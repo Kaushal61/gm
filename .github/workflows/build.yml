@@ -1,0 +1,121 @@
+name: Build GM APK
+
+on:
+  push:
+    paths:
+      - '*.zip'
+  workflow_dispatch:
+
+concurrency:
+  group: build-gm-apk
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Build & Sign APK
+        id: build
+        run: |
+          set -e
+          ZIP=$(git diff-tree --no-commit-id --name-only -r HEAD -- '*.zip' | head -n 1)
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            [ -f "gm.zip" ] && ZIP="gm.zip" || ZIP=$(ls *.zip 2>/dev/null | head -n 1)
+          fi
+          if [ -z "$ZIP" ]; then
+            echo "No .zip file found in repo root."
+            exit 0
+          fi
+
+          rm -rf work build
+          mkdir -p work build/gen build/obj build/dex build/out
+          unzip -q -o "$ZIP" -d work
+
+          MANIFEST=$(find work -name "AndroidManifest.xml" | head -n 1)
+          if [ -z "$MANIFEST" ]; then
+            echo "AndroidManifest.xml not found inside $ZIP"
+            exit 1
+          fi
+          PROJ=$(dirname "$MANIFEST")
+
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          PLAT=$(ls -d "$ANDROID_HOME"/platforms/android-* | sort -V | tail -n 1)
+          AJAR="$PLAT/android.jar"
+
+          RES_ARG=""
+          if [ -d "$PROJ/res" ] && [ -n "$(find "$PROJ/res" -type f)" ]; then
+            "$BT/aapt2" compile --dir "$PROJ/res" -o build/res.zip
+            RES_ARG="build/res.zip"
+          fi
+
+          VER_CODE="${{ github.run_number }}"
+          VER_NAME="1.${{ github.run_number }}"
+
+          "$BT/aapt2" link \
+            -I "$AJAR" \
+            --manifest "$MANIFEST" \
+            --version-code "$VER_CODE" \
+            --version-name "$VER_NAME" \
+            --min-sdk-version 21 \
+            --target-sdk-version 29 \
+            --java build/gen \
+            -o build/unsigned.apk \
+            $RES_ARG
+
+          find "$PROJ" build/gen -name "*.java" > build/sources.txt
+          javac -Xlint:-options -source 8 -target 8 -classpath "$AJAR" -d build/obj @build/sources.txt
+
+          find build/obj -name "*.class" > build/classes.txt
+          mapfile -t CLASSES < build/classes.txt
+          "$BT/d8" --min-api 21 --lib "$AJAR" --output build/dex "${CLASSES[@]}"
+
+          (cd build/dex && zip -q -u ../unsigned.apk classes*.dex)
+          "$BT/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
+
+          KEY=".github/gm-release.jks"
+          if [ ! -f "$KEY" ]; then
+            mkdir -p .github
+            keytool -genkeypair -keystore "$KEY" -alias gm \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass gmcheck123 -keypass gmcheck123 \
+              -dname "CN=GM,O=GM,C=IN"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add "$KEY"
+            git commit -m "Save persistent signing key [skip ci]"
+            git push
+          fi
+
+          "$BT/apksigner" sign \
+            --ks "$KEY" \
+            --ks-key-alias gm \
+            --ks-pass pass:gmcheck123 \
+            --key-pass pass:gmcheck123 \
+            --out build/out/GM.apk \
+            build/aligned.apk
+
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK Artifact
+        if: steps.build.outputs.built == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: GM-APK
+          path: build/out/GM.apk
+
+      - name: Publish Direct Download Release
+        if: steps.build.outputs.built == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest build/out/GM.apk --clobber
+          else
+            gh release create latest build/out/GM.apk --title "GM Latest" --notes "Build #${{ github.run_number }}"
+          fi
